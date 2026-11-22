@@ -349,6 +349,17 @@ impl<Output: Write> Kcp<Output> {
         }
     }
 
+    /// Makes `sn` the next segment to receive, for joining a conversation that is already under
+    /// way: a new control object waits for segment 0, which was sent long ago, and drops anything
+    /// past its receive window. Segments before `sn` are dropped, also any that were buffered.
+    ///
+    /// Not in upstream kcp, which has no way to set where receiving starts.
+    pub fn skip_to(&mut self, sn: u32) {
+        self.rcv_nxt = sn;
+        self.rcv_buf.retain(|seg| timediff(seg.sn, sn) >= 0);
+        self.move_buf();
+    }
+
     // move available data from rcv_buf -> rcv_queue
     pub fn move_buf(&mut self) {
         while !self.rcv_buf.is_empty() {
