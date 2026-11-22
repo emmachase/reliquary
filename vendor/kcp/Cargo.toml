@@ -1,0 +1,19 @@
+# kcp 0.5.3 (https://github.com/Matrix-Zhang/kcp), vendored so the sniffer can join a
+# conversation that is already under way: see `Kcp::skip_to`. Tests and examples left out.
+[package]
+name = "kcp"
+version = "0.5.3"
+authors = ["Matrix <113445886@qq.com>", "Y. T. Chung <zonyitoo@gmail.com>"]
+description = "Reliable-UDP Library for Rust"
+license = "MIT"
+repository = "https://github.com/Matrix-Zhang/kcp"
+edition = "2021"
+publish = false
+
+[features]
+fastack-conserve = []
+
+[dependencies]
+bytes = "1.0"
+log = "0.4"
+thiserror = "1.0.36"
