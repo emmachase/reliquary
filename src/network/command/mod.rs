@@ -29,6 +29,7 @@ macro_rules! proto_rqa {
         pub mod AvatarSync;
         pub mod BoxRelic;
         pub mod ConfirmRelicBoxScRsp;
+        pub mod DoGachaCsReq;
         pub mod DoGachaScRsp;
         pub mod EquipRelic;
         pub mod Equipment;
