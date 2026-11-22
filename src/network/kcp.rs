@@ -1,6 +1,6 @@
 use std::time::SystemTime;
 
-use kcp::{KCP_OVERHEAD, Kcp, get_conv};
+use kcp::{KCP_OVERHEAD, Kcp, get_conv, get_sn};
 use thiserror::Error;
 use tracing::{Level, info, instrument, span, trace, warn};
 
@@ -38,10 +38,22 @@ pub enum KcpError {
     InnerKcpError(#[from] kcp::Error),
 }
 
+/// The command of a KCP segment that carries data
+const KCP_CMD_PUSH: u8 = 81;
+
+/// A sniffer joining a conversation whose first data segment is earlier than this still starts at
+/// the beginning: the segments before are most likely only arriving out of order
+const JOIN_FROM_START_BELOW: u32 = 64;
+
 pub(crate) struct KcpSniffer {
     conv_id: u32,
     kcp: Kcp<Vec<u8>>,
     time_start: SystemTime,
+    /// Whether this sniffer came in partway through the conversation and still has to find where
+    /// a message starts
+    joining: bool,
+    /// Whether it joined partway through and skipped the start of the conversation
+    skipped: bool,
 }
 
 impl KcpSniffer {
@@ -53,7 +65,23 @@ impl KcpSniffer {
             conv_id,
             kcp: new_kcp(conv_id),
             time_start: SystemTime::now(),
+            joining: false,
+            skipped: false,
         }
+    }
+
+    /// A sniffer for a conversation that started before it did, so that segment 0 won't come.
+    /// It waits for the end of a message and receives from the segment after it.
+    pub(crate) fn joining(conv_id: u32) -> Self {
+        KcpSniffer {
+            joining: true,
+            ..KcpSniffer::new(conv_id)
+        }
+    }
+
+    /// Whether this sniffer joined partway through and skipped the start of the conversation
+    pub(crate) fn skipped(&self) -> bool {
+        self.skipped
     }
 
     #[instrument(skip_all, fields(conv_id = self.conv_id, len = segments.len()))]
@@ -77,6 +105,19 @@ impl KcpSniffer {
         // game uses special format which adds 4 bytes at index 4,
         // reprocess to discard bytes 4..8 of every segment
         let segments = reformat_kcp_segments(segments)?;
+
+        if self.joining {
+            match join_point(&segments) {
+                Join::Wait => return Ok(Vec::new()),
+                Join::FromStart => {}
+                Join::At(sn) => {
+                    info!(sn, "joined a conversation under way");
+                    self.kcp.skip_to(sn);
+                    self.skipped = true;
+                }
+            }
+            self.joining = false;
+        }
 
         self.kcp.input(&segments)?;
 
@@ -110,6 +151,40 @@ impl KcpSniffer {
             .expect("time went backwards")
             .as_millis() as u32
     }
+}
+
+/// Where a sniffer joining a conversation starts receiving
+#[derive(Debug, PartialEq, Eq)]
+enum Join {
+    /// No message ends in these segments
+    Wait,
+    /// The conversation is young enough to receive from its first segment
+    FromStart,
+    /// From this segment on, the first after a message ends
+    At(u32),
+}
+
+/// Finds where to start receiving in reformatted segments (see [`reformat_kcp_segments`])
+fn join_point(segments: &[u8]) -> Join {
+    let mut i = 0;
+    let mut first = true;
+    while i + KCP_OVERHEAD <= segments.len() {
+        let segment = &segments[i..];
+        let (cmd, frg, sn) = (segment[4], segment[5], get_sn(segment));
+        let len = u32::from_le_bytes(segment[20..24].try_into().unwrap()) as usize;
+        if cmd == KCP_CMD_PUSH {
+            if first && sn < JOIN_FROM_START_BELOW {
+                return Join::FromStart;
+            }
+            first = false;
+            // Fragments count down, the last of a message is 0
+            if frg == 0 {
+                return Join::At(sn.wrapping_add(1));
+            }
+        }
+        i += KCP_OVERHEAD + len;
+    }
+    Join::Wait
 }
 
 #[inline]
@@ -200,4 +275,49 @@ fn reformat_kcp_segments(data: &[u8]) -> Result<Vec<u8>, KcpError> {
     trace!(" after split: {}", bytes_as_hex(&reformatted_bytes));
 
     Ok(reformatted_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reformatted segment: conv, cmd, frg, wnd, ts, sn, una, len, then `len` bytes
+    fn segment(cmd: u8, frg: u8, sn: u32, len: u32) -> Vec<u8> {
+        let mut bytes = 7u32.to_le_bytes().to_vec();
+        bytes.extend([cmd, frg, 0, 0]);
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(sn.to_le_bytes());
+        bytes.extend(0u32.to_le_bytes());
+        bytes.extend(len.to_le_bytes());
+        bytes.extend(std::iter::repeat_n(0, len as usize));
+        bytes
+    }
+
+    const ACK: u8 = 82;
+
+    #[test]
+    fn a_join_starts_after_the_end_of_a_message() {
+        let segments = [
+            segment(ACK, 0, 9000, 0),
+            segment(KCP_CMD_PUSH, 2, 5000, 10),
+            segment(KCP_CMD_PUSH, 0, 5002, 3),
+        ]
+        .concat();
+        assert_eq!(join_point(&segments), Join::At(5003));
+    }
+
+    #[test]
+    fn a_join_waits_for_a_message_to_end() {
+        let segments = [segment(KCP_CMD_PUSH, 3, 5000, 10), segment(ACK, 0, 1, 0)].concat();
+        assert_eq!(join_point(&segments), Join::Wait);
+        assert_eq!(join_point(&[]), Join::Wait);
+    }
+
+    #[test]
+    fn a_young_conversation_is_joined_from_the_start() {
+        assert_eq!(
+            join_point(&segment(KCP_CMD_PUSH, 1, 3, 10)),
+            Join::FromStart
+        );
+    }
 }

@@ -131,6 +131,9 @@ struct ConversationSniffer {
     deferred_commands: Vec<GameCommand>,
 }
 
+/// How many client commands that didn't decrypt are kept for when the session key arrives
+const MAX_PENDING_SENT: usize = 64;
+
 impl ConversationSniffer {
     fn new(conv_id: u32) -> Self {
         Self {
@@ -140,6 +143,17 @@ impl ConversationSniffer {
             key: None,
             pending_sent: VecDeque::new(),
             deferred_commands: Vec::new(),
+        }
+    }
+
+    /// A conversation that was under way before its handshake could be seen, decrypted with the
+    /// session key from `seed` if it is known
+    fn joining(conv_id: u32, seed: Option<u64>) -> Self {
+        Self {
+            sent_kcp: KcpSniffer::joining(conv_id),
+            recv_kcp: KcpSniffer::joining(conv_id),
+            key: seed.map(new_key_from_seed),
+            ..Self::new(conv_id)
         }
     }
 
@@ -178,6 +192,10 @@ impl ConversationSniffer {
 
         let key = match self.key.as_ref() {
             Some(key) => key,
+            // Past the commands the initial keys are for
+            None if self.sent_kcp.skipped() || self.recv_kcp.skipped() => {
+                return Err(GameCommandError::SessionKeyMissing);
+            }
             None => match lookup_initial_key(initial_keys, get_game_version(&data)) {
                 Some(key) => {
                     self.key = Some(key);
@@ -199,6 +217,10 @@ impl ConversationSniffer {
             // If the client sent this command, we likely used an outdated key.
             // Buffer the original bytes and retry after we get PlayerGetTokenScRsp.
             if let Some(orig) = original_data {
+                // A conversation joined with the wrong key, or none, would keep everything
+                if self.pending_sent.len() >= MAX_PENDING_SENT {
+                    self.pending_sent.pop_front();
+                }
                 self.pending_sent.push_back(orig);
             }
             return Err(GameCommandError::VersionMismatch);
@@ -254,6 +276,8 @@ impl ConversationSniffer {
 pub struct GameSniffer {
     conversations: HashMap<u32, ConversationSniffer>,
     initial_keys: HashMap<u32, Vec<u8>>,
+    /// Seeds of session keys by conversation, for conversations joined partway through
+    session_keys: HashMap<u32, u64>,
 }
 
 impl GameSniffer {
@@ -264,6 +288,17 @@ impl GameSniffer {
     pub fn set_initial_keys(mut self, initial_keys: HashMap<u32, Vec<u8>>) -> Self {
         self.initial_keys = initial_keys;
         self
+    }
+
+    /// The seed of a conversation's session key, from its `PlayerGetTokenScRsp`
+    /// (`secret_key_seed`), for picking the conversation up again when it is joined partway
+    /// through: after a restart, say, with the seed kept from before.
+    ///
+    /// A conversation joined partway through, whose handshake wasn't seen, starts receiving at
+    /// the next message that begins. Without its seed none of it decrypts, as the key is only
+    /// sent at the start.
+    pub fn set_session_key(&mut self, conv_id: u32, seed: u64) {
+        self.session_keys.insert(conv_id, seed);
     }
 
     #[instrument(skip_all, fields(len = bytes.len()))]
@@ -288,11 +323,16 @@ impl GameSniffer {
             ConnectionPacket::SegmentData(direction, kcp_seg) => {
                 let conv_id = kcp::validate_kcp_segment(&kcp_seg)?;
 
-                // Get or create conversation
-                let conversation = self
-                    .conversations
-                    .entry(conv_id)
-                    .or_insert_with(|| ConversationSniffer::new(conv_id));
+                // A conversation without a handshake was under way before we were
+                let conversation = self.conversations.entry(conv_id).or_insert_with(|| {
+                    let seed = self.session_keys.get(&conv_id).copied();
+                    info!(
+                        conv_id,
+                        known_key = seed.is_some(),
+                        "joining a conversation under way"
+                    );
+                    ConversationSniffer::joining(conv_id, seed)
+                });
 
                 let mut commands: Vec<GamePacket> = conversation
                     .receive_kcp_segment(direction, &kcp_seg, &self.initial_keys)?

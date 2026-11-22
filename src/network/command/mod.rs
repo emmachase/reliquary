@@ -69,7 +69,7 @@ macro_rules! proto_rqa {
         pub mod TurnFoodSwitch;
         pub mod WaitDelResource;
 
-    // Untranslated dependencies
+        // Untranslated dependencies
         pub mod BDFGBPHEPDI;
         pub mod BEBNHPCBMPF;
         pub mod BKGPJOBNMKJ;
@@ -207,4 +207,9 @@ pub enum GameCommandError {
     DecryptionKeyMissing,
     #[error("decrypted version does not match expected version")]
     VersionMismatch,
+    /// The conversation was joined partway through without its session key (see
+    /// [`GameSniffer::set_session_key`](crate::network::GameSniffer::set_session_key)). Unlike
+    /// [`DecryptionKeyMissing`](Self::DecryptionKeyMissing) this says nothing about the game version.
+    #[error("conversation was joined partway through and its session key is unknown")]
+    SessionKeyMissing,
 }
